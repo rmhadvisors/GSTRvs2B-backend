@@ -1,5 +1,8 @@
 import pandas as pd
 
+from services.credit_notes import tax_totals
+
+
 def sum_column_by_name(df: pd.DataFrame, possible_names: list) -> float:
     """
     Finds a column in df case-insensitively that matches any of the possible names
@@ -12,7 +15,7 @@ def sum_column_by_name(df: pd.DataFrame, possible_names: list) -> float:
     # Normalize column names for comparison
     # Pass 1: Try to find an exact match first
     for col in df.columns:
-        col_clean = str(col).strip().lower().replace("_", "").replace(" ", "").replace("-", "").replace("/", "")
+        col_clean = str(col).strip().lower().replace("_", "").replace(" ", "").replace("-", "").replace("/", "").replace("(", "").replace(")", "")
         for pn in possible_names:
             if col_clean == pn:
                 target_col = col
@@ -23,7 +26,7 @@ def sum_column_by_name(df: pd.DataFrame, possible_names: list) -> float:
     # Pass 2: Fall back to substring match if no exact match found
     if target_col is None:
         for col in df.columns:
-            col_clean = str(col).strip().lower().replace("_", "").replace(" ", "").replace("-", "").replace("/", "")
+            col_clean = str(col).strip().lower().replace("_", "").replace(" ", "").replace("-", "").replace("/", "").replace("(", "").replace(")", "")
             for pn in possible_names:
                 if pn in col_clean:
                     target_col = col
@@ -67,6 +70,10 @@ def build_itc_summary(
     invoice_mismatch_df: pd.DataFrame,
     not_in_books_df: pd.DataFrame,
     not_in_gstr_df: pd.DataFrame,
+    gstr_cn_df: pd.DataFrame = None,
+    ineligible_df: pd.DataFrame = None,
+    out_of_period_df: pd.DataFrame = None,
+    gstr_dn_df: pd.DataFrame = None,
 ) -> dict:
     """
     Calculate summary totals for Portal, Books, Matched, Mismatch Probable,
@@ -92,10 +99,10 @@ def build_itc_summary(
     validate_section_totals(s1_igst, s1_cgst, s1_sgst, s1_cess, s1_total, "Portal Totals")
 
     # Section 2: Books Totals (Directly from Books sheet)
-    s2_igst = sum_column_by_name(books_df, patterns["igst"]) / 2
-    s2_cgst = sum_column_by_name(books_df, patterns["cgst"]) / 2
-    s2_sgst = sum_column_by_name(books_df, patterns["sgst"]) / 2
-    s2_cess = sum_column_by_name(books_df, patterns["cess"]) / 2
+    s2_igst = sum_column_by_name(books_df, patterns["igst"])
+    s2_cgst = sum_column_by_name(books_df, patterns["cgst"])
+    s2_sgst = sum_column_by_name(books_df, patterns["sgst"])
+    s2_cess = sum_column_by_name(books_df, patterns["cess"])
 
     s2_total = round(s2_igst + s2_cgst + s2_sgst + s2_cess, 2)
 
@@ -154,41 +161,19 @@ def build_itc_summary(
     s7_total = round(s7_igst + s7_cgst + s7_sgst + s7_cess, 2)
     validate_section_totals(s7_igst, s7_cgst, s7_sgst, s7_cess, s7_total, "Invoice Mismatch")
 
-    # Credit Note and Debit Note calculations from GSTR-2B
-    cn_patterns = ["CN", "CRN", "CDN", "CREDIT"]
-    cn_mask = pd.Series(False, index=gstr_df.index)
-    if "document_type" in gstr_df.columns:
-        cn_mask = cn_mask | gstr_df["document_type"].astype(str).str.contains("credit|crn|cn", case=False, na=False)
-    if "invoice_number" in gstr_df.columns:
-        for pattern in cn_patterns:
-            cn_mask = cn_mask | gstr_df["invoice_number"].astype(str).str.contains(pattern, case=False, na=False)
-    for col in ["igst", "cgst", "sgst", "cess", "taxable_value", "gross_amount"]:
-        if col in gstr_df.columns:
-            cn_mask = cn_mask | (pd.to_numeric(gstr_df[col], errors="coerce").fillna(0.0) < 0)
+    # Credit notes come from the CR DR reconciliation (credit_notes.py);
+    # the invoice frames passed in here no longer contain them.
+    cn = tax_totals(gstr_cn_df)
+    s_cn_igst, s_cn_cgst, s_cn_sgst, s_cn_cess, s_cn_total = (
+        cn["igst"], cn["cgst"], cn["sgst"], cn["cess"], cn["total"]
+    )
+    dn = tax_totals(gstr_dn_df)
+    s_dn_igst, s_dn_cgst, s_dn_sgst, s_dn_cess, s_dn_total = (
+        dn["igst"], dn["cgst"], dn["sgst"], dn["cess"], dn["total"]
+    )
+    last_year = tax_totals(out_of_period_df)
 
-    gstr_cn_df = gstr_df[cn_mask]
-
-    dn_patterns = ["DN", "DEBIT"]
-    dn_mask = pd.Series(False, index=gstr_df.index)
-    if "document_type" in gstr_df.columns:
-        dn_mask = dn_mask | gstr_df["document_type"].astype(str).str.contains("debit|dn", case=False, na=False)
-    if "invoice_number" in gstr_df.columns:
-        for pattern in dn_patterns:
-            dn_mask = dn_mask | gstr_df["invoice_number"].astype(str).str.contains(pattern, case=False, na=False)
-    dn_mask = dn_mask & (~cn_mask)
-    gstr_dn_df = gstr_df[dn_mask]
-
-    s_cn_igst = round(abs(float(pd.to_numeric(gstr_cn_df["igst"], errors="coerce").fillna(0.0).sum())), 2) if "igst" in gstr_cn_df.columns else 0.0
-    s_cn_cgst = round(abs(float(pd.to_numeric(gstr_cn_df["cgst"], errors="coerce").fillna(0.0).sum())), 2) if "cgst" in gstr_cn_df.columns else 0.0
-    s_cn_sgst = round(abs(float(pd.to_numeric(gstr_cn_df["sgst"], errors="coerce").fillna(0.0).sum())), 2) if "sgst" in gstr_cn_df.columns else 0.0
-    s_cn_cess = round(abs(float(pd.to_numeric(gstr_cn_df["cess"], errors="coerce").fillna(0.0).sum())), 2) if "cess" in gstr_cn_df.columns else 0.0
-    s_cn_total = round(s_cn_igst + s_cn_cgst + s_cn_sgst + s_cn_cess, 2)
-
-    s_dn_igst = round(abs(float(pd.to_numeric(gstr_dn_df["igst"], errors="coerce").fillna(0.0).sum())), 2) if "igst" in gstr_dn_df.columns else 0.0
-    s_dn_cgst = round(abs(float(pd.to_numeric(gstr_dn_df["cgst"], errors="coerce").fillna(0.0).sum())), 2) if "cgst" in gstr_dn_df.columns else 0.0
-    s_dn_sgst = round(abs(float(pd.to_numeric(gstr_dn_df["sgst"], errors="coerce").fillna(0.0).sum())), 2) if "sgst" in gstr_dn_df.columns else 0.0
-    s_dn_cess = round(abs(float(pd.to_numeric(gstr_dn_df["cess"], errors="coerce").fillna(0.0).sum())), 2) if "cess" in gstr_dn_df.columns else 0.0
-    s_dn_total = round(s_dn_igst + s_dn_cgst + s_dn_sgst + s_dn_cess, 2)
+    ineligible = tax_totals(ineligible_df)
 
     # Final summary calculations
     final_diff = round(s1_total - s2_total, 2)
@@ -236,6 +221,8 @@ def build_itc_summary(
             "cess": s4_cess,
             "total": s4_total,
         },
+        "ineligible": ineligible,
+        "last_year": last_year,
         "not_in_gstr2b": {
             "igst": s5_igst,
             "cgst": s5_cgst,

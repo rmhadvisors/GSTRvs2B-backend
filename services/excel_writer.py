@@ -1,9 +1,12 @@
 import datetime
+import re
 import pandas as pd
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
+
+from services.normalizer import normalize_date
 
 HEADER_FILL = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
 HEADER_FONT = Font(color="FFFFFF", bold=True, size=11)
@@ -28,6 +31,46 @@ def _looks_like_currency(col_name: str) -> bool:
 def _looks_like_date(col_name: str) -> bool:
     lower = col_name.lower()
     return any(h in lower for h in DATE_FIELDS_HINTS)
+
+
+# Misspellings common in the accountant's working files (headers and REMARK
+# values), corrected when the uploaded 2B / TALLY data is copied into the output.
+SPELLING_FIXES = {
+    "PARTACLUR": "PARTICULARS",
+    "PARTACULAR": "PARTICULAR",
+    "PARTACULARS": "PARTICULARS",
+    "TAXEBLE": "TAXABLE",
+    "MACTH": "MATCH",
+    "MACTHED": "MATCHED",
+    "MISMACTH": "MISMATCH",
+    "INELIGBLE": "INELIGIBLE",
+}
+_SPELLING_RE = re.compile(r"\b(" + "|".join(SPELLING_FIXES) + r")\b", re.IGNORECASE)
+
+
+def _fix_spelling(value):
+    if not isinstance(value, str):
+        return value
+
+    def repl(m):
+        fixed = SPELLING_FIXES[m.group(0).upper()]
+        word = m.group(0)
+        if word.isupper():
+            return fixed
+        if word.istitle():
+            return fixed.title()
+        return fixed.lower()
+
+    # "AMT  MISS MACTH" -> "AMT MISMATCH"
+    value = re.sub(r"\bMISS\s+MACTH\b", "MISMATCH", value, flags=re.IGNORECASE)
+    return _SPELLING_RE.sub(repl, value)
+
+
+def _fix_spelling_df(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.rename(columns=_fix_spelling)
+    for col in df.columns[df.dtypes == object]:
+        df[col] = df[col].map(_fix_spelling)
+    return df
 
 
 def _write_dataframe_sheet(ws: Worksheet, df: pd.DataFrame, title: str):
@@ -59,7 +102,8 @@ def _write_dataframe_sheet(ws: Worksheet, df: pd.DataFrame, title: str):
                 if _looks_like_date(col_name):
                     if not isinstance(value, (datetime.date, datetime.datetime, pd.Timestamp)):
                         try:
-                            parsed_date = pd.to_datetime(value, errors='raise')
+                            # Same parser as the engine: ISO year-first, dd/mm/yyyy day-first
+                            parsed_date = normalize_date(value)
                             if pd.notna(parsed_date):
                                 value = parsed_date.to_pydatetime()
                         except Exception:
@@ -93,6 +137,111 @@ def _write_dataframe_sheet(ws: Worksheet, df: pd.DataFrame, title: str):
     # Freeze header + autofilter
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{len(df) + 1}"
+
+
+# Layout shared by MERGED / NOT IN BOOKS / NOT IN 2B / AMT MISMATCH, following
+# the accountant's working file (TAXABLE..SGST in F..I so formulas line up).
+STANDARD_COLUMNS = [
+    "month", "DATE", "PARTICULARS", "INVOICE NO.", "GSTIN", "TAXABLE AMT",
+    "IGST", "CGST", "SGST", "RATE", "SOURCE", "REMARK", "CESS", "NOTE",
+]
+AMOUNT_COLUMNS = ["TAXABLE AMT", "IGST", "CGST", "SGST", "CESS"]
+
+REMARK_BY_STATUS = {
+    "MATCHED": "MATCHED",
+    "MISMATCH_PROBABLE": "AMT MISMATCH",
+    "NOT_IN_BOOKS": "NOT IN BOOKS",
+    "NOT_IN_GSTR2B": "NOT IN 2B",
+    "OUT_OF_PERIOD": "LAST YEAR BILL",
+    "INELIGIBLE": "INELIGIBLE",
+}
+
+
+def standard_rows(df: pd.DataFrame, source: str, sign: int = 1) -> pd.DataFrame:
+    """
+    Convert prepared engine rows (with final `status`) into the standard
+    layout. `sign=-1` negates amounts, so in MERGED a matched Books row and
+    its 2B row net to zero under a filter.
+    """
+    if df is None or df.empty:
+        return pd.DataFrame(columns=STANDARD_COLUMNS)
+
+    dates = pd.to_datetime(df["invoice_date"], errors="coerce")
+    tax = df["igst"] + df["cgst"] + df["sgst"]
+    out = pd.DataFrame({
+        "month": dates.dt.strftime("%b,%y"),
+        "DATE": dates,
+        "PARTICULARS": df["party_name"],
+        "INVOICE NO.": df["invoice_number"],
+        "GSTIN": df["gstin"],
+        "TAXABLE AMT": sign * df["taxable_value"],
+        "IGST": sign * df["igst"],
+        "CGST": sign * df["cgst"],
+        "SGST": sign * df["sgst"],
+        "RATE": (tax / df["taxable_value"].where(df["taxable_value"] != 0)).round(4).fillna(0),
+        "SOURCE": source,
+        "REMARK": df["status"].map(REMARK_BY_STATUS).fillna(df["status"]),
+        "CESS": sign * df["cess"],
+        "NOTE": df["note"].fillna(""),
+    })
+    return out
+
+
+def _write_standard_sheet(ws: Worksheet, df: pd.DataFrame, title: str):
+    """
+    Row 1: title. Row 2: SUBTOTAL per amount column (follows filters, like
+    the manual working file). Row 3: header. Data from row 4.
+    """
+    ws.title = title[:31]
+    ws["A1"] = title
+    ws["A1"].font = Font(bold=True, size=13)
+
+    header_row, first = 3, 4
+    last = max(first, first + len(df) - 1)
+
+    for col_idx, col_name in enumerate(STANDARD_COLUMNS, start=1):
+        cell = ws.cell(row=header_row, column=col_idx, value=col_name)
+        cell.font = HEADER_FONT
+        cell.fill = HEADER_FILL
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = BORDER
+        if col_name in AMOUNT_COLUMNS:
+            letter = get_column_letter(col_idx)
+            total = ws.cell(row=2, column=col_idx, value=f"=SUBTOTAL(9,{letter}{first}:{letter}{last})")
+            total.font = Font(bold=True)
+            total.number_format = "#,##0.00"
+
+    for row_idx, row in enumerate(df.itertuples(index=False), start=first):
+        for col_idx, (col_name, value) in enumerate(zip(STANDARD_COLUMNS, row), start=1):
+            if isinstance(value, pd.Timestamp):
+                value = value.to_pydatetime() if pd.notna(value) else None
+            cell = ws.cell(row=row_idx, column=col_idx, value=value)
+            cell.border = BORDER
+            if row_idx % 2 == 1:
+                cell.fill = ALT_ROW_FILL
+            if col_name == "DATE":
+                cell.number_format = "dd-mm-yyyy"
+            elif col_name in AMOUNT_COLUMNS:
+                cell.number_format = "#,##0.00"
+
+    widths = {"month": 9, "DATE": 12, "PARTICULARS": 34, "INVOICE NO.": 22, "GSTIN": 18,
+              "RATE": 8, "SOURCE": 14, "REMARK": 16, "NOTE": 45}
+    for col_idx, col_name in enumerate(STANDARD_COLUMNS, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = widths.get(col_name, 14)
+
+    ws.freeze_panes = f"A{first}"
+    ws.auto_filter.ref = f"A{header_row}:{get_column_letter(len(STANDARD_COLUMNS))}{last}"
+
+
+def _amount_mismatch_rows(books_rows: pd.DataFrame, gstr_rows: pd.DataFrame) -> pd.DataFrame:
+    """Each mismatched pair as two adjacent lines: Books (+) then 2B (-)."""
+    b = books_rows[books_rows["status"] == "MISMATCH_PROBABLE"]
+    g = gstr_rows[gstr_rows["status"] == "MISMATCH_PROBABLE"]
+    parts = []
+    for pair_id in sorted(b["pair_id"].unique()):
+        parts.append(standard_rows(b[b["pair_id"] == pair_id], "AS PER BOOKS"))
+        parts.append(standard_rows(g[g["pair_id"] == pair_id], "AS PER 2B", sign=-1))
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=STANDARD_COLUMNS)
 
 
 def _write_summary_sheet(ws: Worksheet, summary: dict, title: str):
@@ -205,7 +354,7 @@ def _write_summary_sheet(ws: Worksheet, summary: dict, title: str):
     cell_c7.border = thin_border
     cell_c7.number_format = '"₹"#,##0.00'
 
-    cell_d7 = ws.cell(row=7, column=4, value="Included in above total")
+    cell_d7 = ws.cell(row=7, column=4, value="Not in above total (see CR DR sheet)")
     cell_d7.font = font_calibri_9_reg_grey
     cell_d7.alignment = align_left_center
     cell_d7.border = thin_border
@@ -373,13 +522,14 @@ def _write_itc_summary_sheet(ws: Worksheet, itc_summary: dict, title: str):
     sections_map = [
         ("Section 1 — Portal Totals (GSTR2B)", "portal_totals"),
         ("Less: Credit Note", "credit_note"),
-        ("Add: Credit Note", "debit_note"),
+        ("Add: Debit Note", "debit_note"),
         ("Section 2 — Books Totals", "books_totals"),
         ("Section 3 — Matched ITC", "matched_itc"),
         ("Section 4 — Not in Books", "not_in_books"),
+        ("Section 4a — Ineligible ITC (2B only)", "ineligible"),
         ("Section 5 — Not in GSTR2B", "not_in_gstr2b"),
-        ("Section 6 — Mismatch Probable", "mismatch_probable"),
-        ("Section 7 — Invoice Mismatch", "invoice_mismatch")
+        ("Section 6 — Amount Mismatch", "mismatch_probable"),
+        ("Section 7 — Last Year Bill (2B only)", "last_year"),
     ]
 
     for offset, (label, key) in enumerate(sections_map):
@@ -444,28 +594,245 @@ def _write_itc_summary_sheet(ws: Worksheet, itc_summary: dict, title: str):
     ws.freeze_panes = "A2"
 
 
-def build_workbook(matched_df, mismatch_df, invoice_mismatch_df, duplicate_df, only_in_books_df, only_in_gstr_df, out_of_period_df, summary: dict, gstr2b_df=None, books_df=None, not_in_books_df=None, not_in_gstr_df=None, itc_summary=None) -> Workbook:
+_TAX_COLUMNS = [("IGST", "G"), ("CGST", "H"), ("SGST", "I"), ("CESS", "M")]
+_BODY_FONT = Font(name="Calibri", size=10)
+_BOLD_FONT = Font(name="Calibri", size=11, bold=True)
+_NOTE_FONT = Font(name="Calibri", size=9, color="64748B")
+_TOTAL_FILL = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
+
+
+def _write_cr_dr_sheet(ws: Worksheet, books_cn: pd.DataFrame, gstr_cn: pd.DataFrame) -> dict:
+    """
+    Two stacked blocks in the standard layout: credit notes as per Books, then
+    as per 2B. Each block has its own SUBTOTAL row above its header, as in the
+    manual working file. Returns {"books": subtotal_row, "gstr": subtotal_row}.
+    """
+    ws.title = "CR DR"
+    subtotal_rows = {}
+    top = 1
+    for key, title, df, source in [
+        ("books", "AS PER BOOKS CR", books_cn, "AS PER BOOKS CR"),
+        ("gstr", "AS PER 2B CN", gstr_cn, "AS PER 2B CN"),
+    ]:
+        rows = standard_rows(df, source)
+        subtotal_row, header_row, first = top + 1, top + 2, top + 3
+        last = max(first, first + len(rows) - 1)
+
+        ws.cell(row=top, column=5, value=title).font = Font(bold=True, size=13)
+        for col_idx, col_name in enumerate(STANDARD_COLUMNS, start=1):
+            cell = ws.cell(row=header_row, column=col_idx, value=col_name)
+            cell.font, cell.fill, cell.border = HEADER_FONT, HEADER_FILL, BORDER
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            if col_name in AMOUNT_COLUMNS:
+                letter = get_column_letter(col_idx)
+                total = ws.cell(row=subtotal_row, column=col_idx,
+                                value=f"=SUBTOTAL(9,{letter}{first}:{letter}{last})")
+                total.font = Font(bold=True)
+                total.number_format = "#,##0.00"
+
+        for row_idx, row in enumerate(rows.itertuples(index=False), start=first):
+            for col_idx, (col_name, value) in enumerate(zip(STANDARD_COLUMNS, row), start=1):
+                if isinstance(value, pd.Timestamp):
+                    value = value.to_pydatetime() if pd.notna(value) else None
+                cell = ws.cell(row=row_idx, column=col_idx, value=value)
+                cell.border = BORDER
+                if col_name == "DATE":
+                    cell.number_format = "dd-mm-yyyy"
+                elif col_name in AMOUNT_COLUMNS:
+                    cell.number_format = "#,##0.00"
+
+        subtotal_rows[key] = subtotal_row
+        top = last + 3
+
+    widths = {"month": 9, "DATE": 12, "PARTICULARS": 34, "INVOICE NO.": 22, "GSTIN": 18,
+              "RATE": 8, "SOURCE": 18, "REMARK": 16, "NOTE": 30}
+    for col_idx, col_name in enumerate(STANDARD_COLUMNS, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = widths.get(col_name, 14)
+    return subtotal_rows
+
+
+def _write_itc_sheet(ws: Worksheet, merged_last_row: int, cr_dr_rows: dict, fy_start_year: int, dn_totals: dict):
+    """
+    Formula-driven ITC reconciliation: starts from the tax on the portal (2B)
+    and walks, line by line, to the tax in Books. Every figure links to a
+    sheet total, so filters on those sheets flow through.
+    """
+    ws.title = "ITC"
+    last = max(4, merged_last_row)
+
+    def merged_sum(letter, source):
+        return (f'SUMIFS(MERGED!${letter}$4:${letter}${last},'
+                f'MERGED!$K$4:$K${last},"{source}")')
+
+    cr_books, cr_gstr = cr_dr_rows["books"], cr_dr_rows["gstr"]
+
+    # (key, label, formula(letter, sheet-total-letter) -> str, how-it's-calculated)
+    lines = [
+        ("portal", "Total ITC as per Portal (2B invoices)",
+         lambda L, c: f"=-{merged_sum(L, 'AS PER 2B')}",
+         "All 2B invoices uploaded (MERGED sheet, source AS PER 2B); credit notes are excluded"),
+        ("cn2b", "Less : Credit Note (as per 2B)",
+         lambda L, c: f"='CR DR'!{L}{cr_gstr}",
+         "CR DR sheet, AS PER 2B CN block"),
+        ("dn2b", "Add : Debit Note (as per 2B)",
+         lambda L, c: f"={dn_totals[L]}", "Supplier debit notes in the 2B B2B-CDNR sheet (they add ITC)"),
+        ("net2b", "Total ITC As Per 2B",
+         lambda L, c: f"={c}{{portal}}-{c}{{cn2b}}+{c}{{dn2b}}", "Portal - credit notes + debit notes"),
+        ("inel", "Less : Ineligible ITC",
+         lambda L, c: f"=INELIGIBLE!{L}2",
+         "2B invoices not in Books and tagged INELIGIBLE in the 2B REMARK column"),
+        ("nib", "Less : Not In Books",
+         lambda L, c: f"='NOT IN BOOKS'!{L}2", "2B invoices with no Books entry (excl. ineligible)"),
+        ("ly", "Less : Last Year Bill",
+         lambda L, c: f"='LAST YEAR BILL'!{L}2", "2B invoices dated outside the Books period"),
+        ("ni2b", "Add : Not In 2B",
+         lambda L, c: f"='NOT IN 2B'!{L}2", "Books invoices missing from 2B"),
+        ("mism", "Add : Amount Mismatch (Books - 2B)",
+         lambda L, c: f"='AMT MISMATCH'!{L}2", "Matched invoices whose tax differs; Books minus 2B"),
+        ("cndiff", "Add : Credit Note Difference (2B - Books)",
+         lambda L, c: f"={c}{{cn2b}}-'CR DR'!{L}{cr_books}",
+         "2B credit notes less Books credit notes (unmatched notes)"),
+        ("calc", "Total ITC As Per Books (calculated)",
+         lambda L, c: f"={c}{{net2b}}-{c}{{inel}}-{c}{{nib}}-{c}{{ly}}+{c}{{ni2b}}+{c}{{mism}}+{c}{{cndiff}}",
+         "Total ITC as per 2B, adjusted line by line"),
+        ("ledger", "Total ITC As Per Books (ledger, net of credit notes)",
+         lambda L, c: f"={merged_sum(L, 'AS PER BOOKS')}-'CR DR'!{L}{cr_books}",
+         "Books uploaded (MERGED, source AS PER BOOKS) less Books credit notes"),
+        ("diff", "Difference (calculated - ledger)",
+         lambda L, c: f"={c}{{calc}}-{c}{{ledger}}",
+         "Should be ~0 (matched-invoice rounding within Rs 1 tolerance)"),
+    ]
+
+    ws["A1"] = "ITC RECONCILIATION - 2B to Books"
+    ws["A1"].font = Font(bold=True, size=14)
+    ws["A2"] = "Every line links to the sheet named in the last column; tax heads are shown separately."
+    ws["A2"].font = _NOTE_FONT
+
+    header_row = 4
+    for col_idx, name in enumerate(["Particulars", "IGST", "CGST", "SGST", "CESS", "Total", "How it is calculated"], start=1):
+        cell = ws.cell(row=header_row, column=col_idx, value=name)
+        cell.font, cell.fill, cell.border = HEADER_FONT, HEADER_FILL, BORDER
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    row_of = {key: header_row + 1 + i for i, (key, *_rest) in enumerate(lines)}
+    totals = {"net2b", "calc", "ledger", "diff"}
+    for key, label, formula, note in lines:
+        r = row_of[key]
+        ws.cell(row=r, column=1, value=label)
+        for offset, (_head, src_letter) in enumerate(_TAX_COLUMNS):
+            col_letter = get_column_letter(2 + offset)
+            ws.cell(row=r, column=2 + offset,
+                    value=formula(src_letter, col_letter).format(**row_of))
+        ws.cell(row=r, column=6, value=f"=SUM(B{r}:E{r})")
+        ws.cell(row=r, column=7, value=note).font = _NOTE_FONT
+        for col in range(1, 7):
+            cell = ws.cell(row=r, column=col)
+            cell.border = BORDER
+            if col > 1:
+                cell.number_format = "#,##0.00"
+            if key in totals:
+                cell.font, cell.fill = _BOLD_FONT, _TOTAL_FILL
+            elif col <= 6:
+                cell.font = _BODY_FONT
+
+    # ITC claimed in GSTR-3B, month by month. These are the filed figures, so
+    # they are typed in; the TOTAL row and the comparison below are formulas.
+    t0 = row_of["diff"] + 3
+    ws.cell(row=t0, column=1, value="ITC GSTR 3B (enter the ITC claimed in each month's return)").font = _BOLD_FONT
+    for col_idx, name in enumerate(["MONTH", "IGST", "CGST", "SGST", "CESS", "Total"], start=1):
+        cell = ws.cell(row=t0 + 1, column=col_idx, value=name)
+        cell.font, cell.fill, cell.border = HEADER_FONT, HEADER_FILL, BORDER
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    first_m = t0 + 2
+    for i in range(12):
+        r = first_m + i
+        month = datetime.datetime(fy_start_year + (3 + i) // 12, (3 + i) % 12 + 1, 1)
+        ws.cell(row=r, column=1, value=month).number_format = "mmm-yy"
+        for col in range(2, 6):
+            ws.cell(row=r, column=col).number_format = "#,##0.00"
+        ws.cell(row=r, column=6, value=f"=SUM(B{r}:E{r})").number_format = "#,##0.00"
+        for col in range(1, 7):
+            ws.cell(row=r, column=col).border = BORDER
+    tr = first_m + 12
+    ws.cell(row=tr, column=1, value="TOTAL")
+    for col in range(2, 7):
+        letter = get_column_letter(col)
+        ws.cell(row=tr, column=col, value=f"=SUM({letter}{first_m}:{letter}{tr - 1})").number_format = "#,##0.00"
+    for col in range(1, 7):
+        cell = ws.cell(row=tr, column=col)
+        cell.font, cell.fill, cell.border = _BOLD_FONT, _TOTAL_FILL, BORDER
+    ws.cell(row=tr + 1, column=1, value="Difference (3B claimed - ITC as per Books)").font = _NOTE_FONT
+    for col in range(2, 7):
+        letter = get_column_letter(col)
+        ws.cell(row=tr + 1, column=col,
+                value=f"={letter}{tr}-{letter}{row_of['calc']}").number_format = "#,##0.00"
+
+    ws.column_dimensions["A"].width = 52
+    for letter in "BCDEF":
+        ws.column_dimensions[letter].width = 16
+    ws.column_dimensions["G"].width = 80
+    ws.freeze_panes = "B5"
+
+
+def tax_totals_dn(df) -> dict:
+    """Debit-note tax by the ITC sheet's source column letters (G, H, I, M)."""
+    cols = {"G": "igst", "H": "cgst", "I": "sgst", "M": "cess"}
+    return {L: (round(float(pd.to_numeric(df[f], errors="coerce").fillna(0.0).sum()), 2)
+                if df is not None and f in df.columns else 0.0) for L, f in cols.items()}
+
+
+def build_workbook(summary: dict, gstr_rows: pd.DataFrame, books_rows: pd.DataFrame,
+                   gstr2b_df=None, books_df=None, itc_summary=None,
+                   gstr_cn=None, books_cn=None, gstr_dn=None) -> Workbook:
+    """
+    Sheets: ITC, ITC Summary, MERGED, NOT IN BOOKS, NOT IN 2B, INELIGIBLE,
+    AMT MISMATCH, CR DR, LAST YEAR BILL, then the uploaded 2B and TALLY data
+    as received (with common misspellings corrected).
+    """
     wb = Workbook()
+    wb.remove(wb.active)
+    sheet = wb.create_sheet
 
-    ws_summary = wb.active
-    #_write_summary_sheet(ws_summary, summary, "Executive Summary")
-    
+    gstr_cn = gstr_cn if gstr_cn is not None else gstr_rows.iloc[0:0]
+    books_cn = books_cn if books_cn is not None else books_rows.iloc[0:0]
+
+    merged = pd.concat([
+        standard_rows(books_rows, "AS PER BOOKS"),
+        standard_rows(gstr_rows, "AS PER 2B", sign=-1),
+    ], ignore_index=True)
+
+    itc_ws = sheet("ITC")  # filled once CR DR rows are known
     if itc_summary is not None:
-        ws_itc = wb.create_sheet("ITC Summary")
-        _write_itc_summary_sheet(ws_itc, itc_summary, "ITC Summary")
+        _write_itc_summary_sheet(sheet("ITC Summary"), itc_summary, "ITC Summary")
 
-    _write_dataframe_sheet(wb.create_sheet("Matched"), matched_df, "Matched")
-    _write_dataframe_sheet(wb.create_sheet("Mismatch-Probable"), mismatch_df, "Mismatch-Probable")
-    _write_dataframe_sheet(wb.create_sheet("Invoice Mismatch"), invoice_mismatch_df, "Invoice Mismatch")
-    
-    if not_in_books_df is not None:
-        _write_dataframe_sheet(wb.create_sheet("(Not in Books)"), not_in_books_df, "(Not in Books)")
-    if not_in_gstr_df is not None:
-        _write_dataframe_sheet(wb.create_sheet("(Not in GSTR2B)"), not_in_gstr_df, "(Not in GSTR2B)")
+    _write_standard_sheet(sheet("MERGED"), merged, "MERGED")
 
+    not_in_books = gstr_rows[gstr_rows["status"] == "NOT_IN_BOOKS"]
+    _write_standard_sheet(sheet("NOT IN BOOKS"), standard_rows(not_in_books, "AS PER 2B"), "NOT IN BOOKS")
+
+    not_in_2b = books_rows[books_rows["status"] == "NOT_IN_GSTR2B"]
+    _write_standard_sheet(sheet("NOT IN 2B"), standard_rows(not_in_2b, "AS PER BOOKS"), "NOT IN 2B")
+
+    ineligible = gstr_rows[gstr_rows["status"] == "INELIGIBLE"]
+    _write_standard_sheet(sheet("INELIGIBLE"), standard_rows(ineligible, "AS PER 2B"), "INELIGIBLE")
+
+    _write_standard_sheet(sheet("AMT MISMATCH"), _amount_mismatch_rows(books_rows, gstr_rows), "AMT MISMATCH")
+
+    cr_dr_rows = _write_cr_dr_sheet(sheet("CR DR"), books_cn, gstr_cn)
+
+    out_of_period = gstr_rows[gstr_rows["status"] == "OUT_OF_PERIOD"]
+    _write_standard_sheet(sheet("LAST YEAR BILL"), standard_rows(out_of_period, "AS PER 2B"), "LAST YEAR BILL")
+
+    # latest date: the earliest can be a prior-year bill
+    first_date = pd.to_datetime(merged["DATE"], errors="coerce").max()
+    fy_start = (first_date.year if first_date.month >= 4 else first_date.year - 1) if pd.notna(first_date)         else datetime.date.today().year
+    _dn = tax_totals_dn(gstr_dn)
+    _write_itc_sheet(itc_ws, 3 + len(merged), cr_dr_rows, fy_start, _dn)
+
+    # Uploaded data as received, without the engine's helper column
     if gstr2b_df is not None:
-        _write_dataframe_sheet(wb.create_sheet("GSTR2B"), gstr2b_df, "GSTR2B")
+        _write_dataframe_sheet(sheet("2B"), _fix_spelling_df(gstr2b_df.drop(columns="source_row_num", errors="ignore")), "2B")
     if books_df is not None:
-        _write_dataframe_sheet(wb.create_sheet("Books"), books_df, "Books")
+        _write_dataframe_sheet(sheet("TALLY"), _fix_spelling_df(books_df.drop(columns="source_row_num", errors="ignore")), "TALLY")
 
     return wb

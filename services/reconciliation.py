@@ -9,6 +9,7 @@ import time
 import datetime
 import numpy as np
 import pandas as pd
+from rapidfuzz import fuzz
 
 COMPARE_FIELDS = ["taxable_value", "cgst", "sgst", "igst", "cess", "gross_amount"]
 
@@ -135,16 +136,9 @@ def build_summary(gstr_df, books_df, matched_df, mismatch_probable_df, invoice_m
     total_gst_books = round(books_df[["cgst", "sgst", "igst", "cess"]].sum().sum(), 2)
     total_gst_gstr = round(gstr_df[["cgst", "sgst", "igst", "cess"]].sum().sum(), 2)
 
-    # Calculate GSTR-2B credit notes total tax (in-period)
-    # Check if Invoice Number contains CN, CRN, CDN, CREDIT or if Taxable Value / Gross Amount is negative
-    cn_patterns = ["CN", "CRN", "CDN", "CREDIT"]
-    cn_mask = pd.Series(False, index=gstr_df.index)
-    for pattern in cn_patterns:
-        cn_mask = cn_mask | gstr_df["invoice_number"].astype(str).str.contains(pattern, case=False, na=False)
-    cn_mask = cn_mask | (gstr_df["taxable_value"] < 0) | (gstr_df["gross_amount"] < 0)
-    
-    credit_notes_df = gstr_df[cn_mask]
-    credit_notes_gstr = round(credit_notes_df[["cgst", "sgst", "igst", "cess"]].sum().sum(), 2)
+    # Credit notes are split off before matching (services/credit_notes.py);
+    # the caller fills this in from the CR DR reconciliation.
+    credit_notes_gstr = 0.0
 
     # Get dynamic period string
     valid_books_dates = pd.to_datetime(books_df["invoice_date"], errors='coerce').dropna()
@@ -319,20 +313,23 @@ def perform_matching(gstr_in_period: pd.DataFrame, books_df: pd.DataFrame, setti
                         pair_score = 100 if raw_g == raw_b else 90
                     else:
                         pair_score = 80 if raw_g == raw_b else 70
-                    gross_diff = abs(g["gross_amount"] - b["gross_amount"])
-                    candidates.append((pair_score, -gross_diff, g_idx, b_idx, g, b))
                 elif is_sad_match:
                     # Priority 2: Same GSTIN + Supplier-Amount-Date match (different invoice number)
                     pair_score = 50
-                    gross_diff = abs(g["gross_amount"] - b["gross_amount"])
-                    candidates.append((pair_score, -gross_diff, g_idx, b_idx, g, b))
+                else:
+                    continue
+                # Rupee-rounded gross difference, then invoice-number similarity,
+                # break ties between equal-amount candidates (e.g. 96 vs 97)
+                gross_diff = round(abs(g["gross_amount"] - b["gross_amount"]))
+                similarity = fuzz.ratio(norm_g, norm_b)
+                candidates.append((pair_score, -gross_diff, similarity, g_idx, b_idx, g, b))
 
-        # Sort candidate pairs: higher score first, smaller gross difference second
-        candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        # Sort candidate pairs: higher score first, smaller gross difference, then closer invoice number
+        candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
 
         used_g = set()
         used_b = set()
-        for score, neg_diff, g_idx, b_idx, g, b in candidates:
+        for score, neg_diff, similarity, g_idx, b_idx, g, b in candidates:
             if g_idx in used_g or b_idx in used_b:
                 continue
             used_g.add(g_idx)
@@ -413,48 +410,38 @@ def classify_matches(matched_pairs: list, gstr_df: pd.DataFrame, books_df: pd.Da
             "Remarks": ""
         }
 
-        # Apply strict classification rules:
-        if supplier_matches and amount_matches and date_ok:
-            if row["Status"] == "Invoice Mismatch":
-                print(
-                    f"Books Raw={repr(raw_b)} | GSTR Raw={repr(raw_g)} | "
-                    f"Books Norm={repr(norm_b)} | GSTR Norm={repr(norm_g)}"
-                )
-            if invoice_match:
-                status_val = "MATCHED"
-                row["Status"] = "Matched"
-                if raw_g == raw_b:
-                    row["Remarks"] = "Exact invoice number, date, and financial values matched successfully."
-                else:
-                    row["Remarks"] = "Invoice number matches after normalization. Date and financials matched successfully."
-                matched_rows.append(row)
-            else:
-                # Classify as Invoice Mismatch only if there is a single unambiguous SAD match candidate on both sides
-                if num_g_sad == 1 and num_b_sad == 1:
-                    status_val = "INVOICE_MISMATCH"
-                    row["Status"] = "Invoice Mismatch"
-                    row["Remarks"] = f"Unambiguous financial/date match, but invoice number mismatch (Books: {raw_b}, GSTR: {raw_g})."
-                    invoice_mismatch_rows.append(row)
-                else:
-                    status_val = "MISMATCH_PROBABLE"
-                    row["Status"] = "Mismatch Probable"
-                    row["Remarks"] = f"Ambiguous candidates matching financial/date conditions (Books candidates: {num_b_sad}, GSTR candidates: {num_g_sad})."
-                    mismatch_probable_rows.append(row)
+        # Notes carried on matched / mismatched pairs
+        notes = []
+        if not invoice_match:
+            notes.append(f"Invoice mismatch (Books: {raw_b}, 2B: {raw_g})")
+        if not date_ok:
+            gap = abs((g["invoice_date"] - b["invoice_date"]).days)
+            notes.append(f"Date differs by {gap} days")
+        amount_fields = [f for f in mismatched_fields if f != "invoice_date"]
+
+        # Classification: every amount equal -> Matched (any invoice-number or
+        # date difference is only a note); any amount different, including
+        # IGST booked against CGST+SGST -> Amount Mismatch.
+        if supplier_matches and not amount_fields:
+            status_val = "MATCHED"
+            row["Status"] = "Matched"
+            row["Remarks"] = "; ".join(notes) if notes else "Invoice number, date and amounts matched."
+            matched_rows.append(row)
         else:
-            # Otherwise -> MISMATCH_PROBABLE
             status_val = "MISMATCH_PROBABLE"
-            row["Status"] = "Mismatch Probable"
-            if mismatched_fields:
-                row["Remarks"] = "Mismatched values: " + ", ".join([f.replace("_", " ").title() for f in mismatched_fields])
-            else:
-                row["Remarks"] = "Supplier and invoice matched, but date/financial values are not within tolerance."
+            row["Status"] = "Amount Mismatch"
+            row["Remarks"] = "; ".join(
+                ["Mismatched values: " + ", ".join(f.replace("_", " ").title() for f in amount_fields)] + notes
+            )
             mismatch_probable_rows.append(row)
 
         # Update statuses in the original DataFrames
-        gstr_df.loc[g["orig_index"], "status"] = status_val
-        books_df.loc[b["orig_index"], "status"] = status_val
-        gstr_df.loc[g["orig_index"], "match_confidence"] = conf
-        books_df.loc[b["orig_index"], "match_confidence"] = conf
+        pair_id = len(matched_rows) + len(mismatch_probable_rows)
+        for df, rec in ((gstr_df, g), (books_df, b)):
+            df.loc[rec["orig_index"], "status"] = status_val
+            df.loc[rec["orig_index"], "match_confidence"] = conf
+            df.loc[rec["orig_index"], "pair_id"] = pair_id
+            df.loc[rec["orig_index"], "note"] = "; ".join(notes)
 
     matched_df = pd.DataFrame(matched_rows) if matched_rows else pd.DataFrame(columns=[
         "Source Row (Books)", "Source Row (2B)", "GSTIN", "Matched GSTIN",
@@ -556,10 +543,9 @@ def build_unmatched(
     else:
         not_in_books_df = gstr_unmatched.copy()
 
-    if books_aligned is not None:
-        not_in_gstr_df = books_aligned.loc[books_unmatched.index].copy()
-    else:
-        not_in_gstr_df = books_unmatched.copy()
+    # Prepared rows, not the raw sheet: Tally's tax columns are named per rate
+    # ("Input IGST @ 18%", ...) and RCM journals have no row in the raw sheet
+    not_in_gstr_df = books_unmatched.copy()
 
     return only_in_books_df, only_in_gstr_df, out_of_period_df, not_in_books_df, not_in_gstr_df
 
@@ -652,7 +638,8 @@ def propagate_gstins(gstr_df: pd.DataFrame, books_df: pd.DataFrame):
     # print(f"GSTIN Propagation: Filled {filled_books_count} missing GSTINs in Books and {filled_gstr_count} in GSTR.")
 
 
-def reconcile(gstr_df: pd.DataFrame, books_df: pd.DataFrame, gstr_aligned: pd.DataFrame = None, books_aligned: pd.DataFrame = None):
+def reconcile(gstr_df: pd.DataFrame, books_df: pd.DataFrame, gstr_aligned: pd.DataFrame = None, books_aligned: pd.DataFrame = None,
+              period=None):
     """
     Run the full reconciliation pipeline using Refined Greedy Row-by-Row Matching.
     """
@@ -666,6 +653,9 @@ def reconcile(gstr_df: pd.DataFrame, books_df: pd.DataFrame, gstr_aligned: pd.Da
     books_df["status"] = "UNPROCESSED"
     gstr_df["match_confidence"] = 0
     books_df["match_confidence"] = 0
+    for df in (gstr_df, books_df):
+        df["pair_id"] = 0
+        df["note"] = ""
 
     # Propagate GSTINs from known name-GSTIN mappings before matching
     propagate_gstins(gstr_df, books_df)
@@ -674,8 +664,11 @@ def reconcile(gstr_df: pd.DataFrame, books_df: pd.DataFrame, gstr_aligned: pd.Da
     gstr_dup_counts, books_dup_counts = detect_duplicates(gstr_df, books_df)
 
     # Determine date range and assign OUT_OF_PERIOD status
+    # The register's printed period wins; otherwise the span of Books dates
     valid_books_dates = books_df["invoice_date"].dropna()
-    if not valid_books_dates.empty:
+    if period is not None:
+        min_date, max_date = period
+    elif not valid_books_dates.empty:
         min_date = valid_books_dates.min()
         max_date = valid_books_dates.max()
     else:
@@ -702,51 +695,11 @@ def reconcile(gstr_df: pd.DataFrame, books_df: pd.DataFrame, gstr_aligned: pd.Da
         matched_pairs, gstr_df, books_df, gstr_dup_counts, books_dup_counts, settings
     )
 
-    # Build lookup sets
-    books_keys = set()
-    for _, row in books_df.iterrows():
-        g = row.get("gstin")
-        inv = row.get("invoice_number_norm")
-        if pd.notna(g) and pd.notna(inv):
-            g_str = str(g).strip().upper()
-            inv_str = str(inv).strip().upper()
-            if g_str and inv_str and g_str != "NAN" and inv_str != "NAN":
-                books_keys.add((g_str, inv_str))
-
-    gstr_keys = set()
-    for _, row in gstr_df.iterrows():
-        g = row.get("gstin")
-        inv = row.get("invoice_number_norm")
-        if pd.notna(g) and pd.notna(inv):
-            g_str = str(g).strip().upper()
-            inv_str = str(inv).strip().upper()
-            if g_str and inv_str and g_str != "NAN" and inv_str != "NAN":
-                gstr_keys.add((g_str, inv_str))
-
-    # Update remaining UNPROCESSED rows to unmatched statuses based on existence in the opposite dataset
-    for idx, row in gstr_df.iterrows():
-        if row["status"] == "UNPROCESSED":
-            g = row.get("gstin")
-            inv = row.get("invoice_number_norm")
-            g_str = str(g).strip().upper() if pd.notna(g) else ""
-            inv_str = str(inv).strip().upper() if pd.notna(inv) else ""
-            
-            if (g_str, inv_str) not in books_keys:
-                gstr_df.at[idx, "status"] = "NOT_IN_BOOKS"
-            else:
-                gstr_df.at[idx, "status"] = "MISMATCH_PROBABLE"
-
-    for idx, row in books_df.iterrows():
-        if row["status"] == "UNPROCESSED":
-            g = row.get("gstin")
-            inv = row.get("invoice_number_norm")
-            g_str = str(g).strip().upper() if pd.notna(g) else ""
-            inv_str = str(inv).strip().upper() if pd.notna(inv) else ""
-            
-            if (g_str, inv_str) not in gstr_keys:
-                books_df.at[idx, "status"] = "NOT_IN_GSTR2B"
-            else:
-                books_df.at[idx, "status"] = "MISMATCH_PROBABLE"
+    # Every row left unpaired is missing from the other side. (A second copy
+    # of an invoice number that was already paired also lands here, so it is
+    # listed instead of silently dropped.)
+    gstr_df.loc[gstr_df["status"] == "UNPROCESSED", "status"] = "NOT_IN_BOOKS"
+    books_df.loc[books_df["status"] == "UNPROCESSED", "status"] = "NOT_IN_GSTR2B"
 
     # 5. Diagnostic Logging for every invoice (commented out)
     # print("=== DIAGNOSTIC LOGGING FOR ALL INVOICES ===")
@@ -833,5 +786,7 @@ def reconcile(gstr_df: pd.DataFrame, books_df: pd.DataFrame, gstr_aligned: pd.Da
         "not_in_books": not_in_books_df,
         "not_in_gstr": not_in_gstr_df,
         "summary": summary,
+        "gstr_rows": gstr_df,
+        "books_rows": books_df,
     }
 

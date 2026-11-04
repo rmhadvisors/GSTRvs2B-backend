@@ -28,13 +28,22 @@ def normalize_gstin(val) -> str:
     return "".join(c for c in str(val).strip().upper() if c.isalnum())
 
 
+# "2026-2027", "2026-27" and "26-27" all name the same financial year
+_FY_RE = re.compile(r"(?<!\d)20(\d{2})\s*[-/]\s*(?:20)?(\d{2})(?!\d)")
+# Leading zeros of a number part ("027" == "27", "ILL/005" == "ILL/5")
+_LEADING_ZERO_RE = re.compile(r"(?<!\d)0+(?=\d)")
+
+
 def normalize_invoice(val) -> str:
     """
-    Normalize invoice number: uppercase, remove spaces, remove /, -, ., and _.
+    Normalize invoice number: uppercase, unify financial-year tokens, drop
+    leading zeros of number parts, remove spaces, /, -, ., and _.
     """
     if pd.isna(val) or str(val).strip().lower() in ["nan", "none", ""]:
         return ""
     s = str(val).strip().upper()
+    s = _FY_RE.sub(r"\1-\2", s)
+    s = _LEADING_ZERO_RE.sub("", s)
     for c in [" ", "/", "-", ".", "_"]:
         s = s.replace(c, "")
     return s
@@ -165,6 +174,11 @@ def prepare_dataframe(df: pd.DataFrame, source: str) -> pd.DataFrame:
             df[field] = normalize_amount_series(df[field])
         else:
             df[field] = 0.0
+
+    # Files without an invoice-value column (or with blank cells) fall back
+    # to taxable value + taxes
+    derived_gross = df[["taxable_value", "igst", "cgst", "sgst", "cess"]].sum(axis=1).round(2)
+    df["gross_amount"] = df["gross_amount"].where(df["gross_amount"] != 0, derived_gross)
 
     if "document_type" not in df.columns:
         df["document_type"] = ""

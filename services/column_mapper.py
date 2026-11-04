@@ -10,7 +10,10 @@ Uses exact alias matching first, then falls back to fuzzy header matching
 """
 
 import re
+import pandas as pd
 from rapidfuzz import fuzz, process
+
+from services.normalizer import normalize_amount_series
 
 # Standard internal field name -> list of header aliases we expect to see
 # in real-world GSTR-2B exports and purchase-register / books exports.
@@ -20,19 +23,22 @@ PRIMARY_COLUMN_ALIASES = {
         "gstin", "gstin uin", "supplier gstin", "vendor gstin", "ctin", "ctin uin",
         "party gstin", "supplier's gstin", "vendor's gstin", "supplier gst",
         "vendor gst", "party gst", "supplier_gstin", "vendor_gstin", "customer gstin",
+        "gstin of supplier",
     ],
     "party_name": [
-        "supplier name", "vendor name", "party name", "trade name", "legal name",
+        "supplier name", "vendor name", "party name", "trade name", "legal name", "trade/legal name",
         "name of supplier", "name of vendor", "customer name", "supplier_name", "vendor_name",
     ],
     "invoice_number": [
         "invoice number", "invoice no", "invoice no.", "inv no", "inv no.",
         "invoice #", "invoice num", "invoice id", "invoice_id", "bill_num",
+        "supplier invoice no", "supplier invoice number",
+        "note number", "note no", "credit note number", "credit note no",
     ],
     "invoice_date": [
         "invoice date", "inv date", "bill date", "voucher date", "doc date",
         "document date", "invoice dt", "inv dt", "bill dt", "voucher dt", "doc dt",
-        "invoice_date", "voucher_date", "bill_date",
+        "invoice_date", "voucher_date", "bill_date", "note date",
     ],
     "taxable_value": [
         "taxable value", "taxable amount", "taxable amt", "taxable val",
@@ -46,7 +52,7 @@ PRIMARY_COLUMN_ALIASES = {
         "cgst 9", "cgst 14", "cgst 6", "cgst 2.5", "cgst 1.5",
     ],
     "sgst": [
-        "sgst", "sgst amount", "sgst amt", "utgst", "sgst_amount", "sgst_amt", "sgst amount (rs.)", "sgst_amount_(rs.)",
+        "sgst", "sgst amount", "sgst amt", "utgst", "state/ut tax", "sgst_amount", "sgst_amt", "sgst amount (rs.)", "sgst_amount_(rs.)",
         "input sgst", "sgst tax", "input sgst 9", "input sgst 14", "input sgst 6", "input sgst 2.5", "input sgst 1.5",
         "sgst 9", "sgst 14", "sgst 6", "sgst 2.5", "sgst 1.5",
     ],
@@ -63,16 +69,18 @@ PRIMARY_COLUMN_ALIASES = {
         "gross amount", "invoice value", "invoice total", "total invoice value",
         "total value", "total amount", "invoice amount", "gross value",
         "bill amount", "invoice value (rs.)", "gross amount (rs.)", "total amount (rs.)",
-        "invoice_value_(rs.)", "gross_amount_(rs.)", "total_amount_(rs.)",
+        "invoice_value_(rs.)", "gross_amount_(rs.)", "total_amount_(rs.)", "gross total",
+        "note value",
     ],
     "document_type": [
         "document type", "doc type", "invoice type", "type of document",
+        "voucher type", "vch type", "note type",
     ],
 }
 
 SECONDARY_COLUMN_ALIASES = {
     "gstin": ["gst no", "gst number", "gstin of supplier", "gstin 2b", "gstin books", "gst"],
-    "party_name": ["supplier", "vendor", "name", "party", "particulars"],
+    "party_name": ["supplier", "vendor", "name", "party", "particulars", "particular", "partaclur"],
     "invoice_number": [
         "bill no", "bill number", "voucher no", "doc no", "document no", "document number",
         "voucher number", "doc number", "ref no", "reference no", "reference number",
@@ -88,26 +96,107 @@ SECONDARY_COLUMN_ALIASES = {
     "document_type": [],
 }
 
-# Build flat lookup dictionaries
+def _clean_header(header: str) -> str:
+    """Lowercase, strip, and collapse whitespace/punctuation/slashes for matching."""
+    text = str(header).strip().lower()
+    # Currency markers like "(₹)" / "(rs.)" carry no meaning for mapping
+    text = re.sub(r"\(\s*(₹|rs\.?)\s*\)|₹", " ", text)
+    text = re.sub(r"[_\-\.\/\\#@%()']+", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+# Build flat lookup dictionaries, keyed by the cleaned alias so that lookups
+# with _clean_header(column) hit regardless of the alias's punctuation.
 _PRIMARY_ALIAS_LOOKUP = {}
 for _field, _aliases in PRIMARY_COLUMN_ALIASES.items():
     for _alias in _aliases:
-        _PRIMARY_ALIAS_LOOKUP[_alias.strip().lower()] = _field
+        _PRIMARY_ALIAS_LOOKUP[_clean_header(_alias)] = _field
 
 _SECONDARY_ALIAS_LOOKUP = {}
 for _field, _aliases in SECONDARY_COLUMN_ALIASES.items():
     for _alias in _aliases:
-        _SECONDARY_ALIAS_LOOKUP[_alias.strip().lower()] = _field
+        _SECONDARY_ALIAS_LOOKUP[_clean_header(_alias)] = _field
 
 _ALIAS_LOOKUP = {**_PRIMARY_ALIAS_LOOKUP, **_SECONDARY_ALIAS_LOOKUP}
 
 
-def _clean_header(header: str) -> str:
-    """Lowercase, strip, and collapse whitespace/punctuation/slashes for matching."""
-    text = str(header).strip().lower()
-    text = re.sub(r"[_\-\.\/\\#]+", " ", text)
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
+def count_header_matches(headers, fuzzy_threshold: int = 82) -> int:
+    """Count how many of `headers` look like a known column alias."""
+    match_count = 0
+    all_alias_texts = list(_ALIAS_LOOKUP.keys())
+    for col in headers:
+        if pd.isna(col) or not str(col).strip():
+            continue
+        cleaned = _clean_header(str(col))
+        if cleaned in _ALIAS_LOOKUP:
+            match_count += 1
+            continue
+        best = process.extractOne(cleaned, all_alias_texts, scorer=fuzz.token_sort_ratio)
+        if best and best[1] >= fuzzy_threshold:
+            match_count += 1
+    return match_count
+
+
+def _combine_header_rows(upper, lower) -> list:
+    """
+    Merge a two-row header (e.g. GSTR-2B portal: "Invoice Details" above
+    "Invoice number"): the lower row's label wins where present, otherwise
+    the upper row's label is kept.
+    """
+    return [
+        lo if not pd.isna(lo) and str(lo).strip() else up
+        for up, lo in zip(upper, lower)
+    ]
+
+
+_TALLY_TAX_RE = re.compile(r"\b(igst|cgst|sgst|utgst|cess)\b")
+
+
+def collapse_tally_ledgers(df):
+    """
+    Tally purchase registers list one column per ledger after "Gross Total"
+    (Purchase A/c (18%), Freight Charges, Input CGST @ 9%, Input CGST @ 6%,
+    Round Off, ...). Sum them into single Taxable Value / IGST / CGST / SGST /
+    Cess columns so mapping sees one column per field.
+
+    Taxable value = every ledger column that is not a tax, round-off or
+    TDS/TCS column. Single-letter helper columns (T / I / C / S / R) that
+    are sometimes added by hand are dropped.
+    """
+    cleaned = [_clean_header(c) for c in df.columns]
+    if "gross total" not in cleaned:
+        return df
+
+    start = cleaned.index("gross total") + 1
+    taxable_cols, drop_cols = [], []
+    tax_cols = {"igst": [], "cgst": [], "sgst": [], "cess": []}
+
+    for col, clean in zip(df.columns[start:], cleaned[start:]):
+        if col == "source_row_num":
+            continue
+        drop_cols.append(col)
+        match = _TALLY_TAX_RE.search(clean)
+        if len(clean) <= 1 or "round" in clean or re.search(r"\b(tds|tcs)\b", clean):
+            continue
+        if match:
+            head = "sgst" if match.group(1) == "utgst" else match.group(1)
+            tax_cols[head].append(col)
+        else:
+            taxable_cols.append(col)
+
+    def total(cols):
+        if not cols:
+            return pd.Series(0.0, index=df.index)
+        return sum(normalize_amount_series(df[c]) for c in cols).round(2)
+
+    out = df.drop(columns=drop_cols)
+    out["Taxable Value"] = total(taxable_cols)
+    out["IGST"] = total(tax_cols["igst"])
+    out["CGST"] = total(tax_cols["cgst"])
+    out["SGST"] = total(tax_cols["sgst"])
+    out["Cess"] = total(tax_cols["cess"])
+    return out
 
 
 def align_header_row(df, fuzzy_threshold: int = 82):
@@ -117,24 +206,8 @@ def align_header_row(df, fuzzy_threshold: int = 82):
 
     Returns (aligned_df, header_row_index_or_none)
     """
-    import pandas as pd
-
     def count_matches(headers) -> int:
-        match_count = 0
-        all_alias_texts = list(_ALIAS_LOOKUP.keys())
-        for col in headers:
-            if pd.isna(col):
-                continue
-            cleaned = _clean_header(str(col))
-            # Check exact match
-            if cleaned in _ALIAS_LOOKUP:
-                match_count += 1
-                continue
-            # Check fuzzy match
-            best = process.extractOne(cleaned, all_alias_texts, scorer=fuzz.token_sort_ratio)
-            if best and best[1] >= fuzzy_threshold:
-                match_count += 1
-        return match_count
+        return count_header_matches(headers, fuzzy_threshold)
 
     best_row_idx = -1
     best_matches = count_matches(df.columns)
@@ -147,13 +220,24 @@ def align_header_row(df, fuzzy_threshold: int = 82):
             best_row_idx = idx
 
     if best_row_idx != -1:
-        # Promote row best_row_idx to columns
+        # Promote row best_row_idx to columns, merging in the row above or
+        # below when the header is split over two rows
         new_cols = df.iloc[best_row_idx].tolist()
+        data_start = best_row_idx + 1
+        if best_row_idx > 0:
+            combined = _combine_header_rows(df.iloc[best_row_idx - 1].tolist(), new_cols)
+            if count_matches(combined) > best_matches:
+                new_cols, best_matches = combined, count_matches(combined)
+        if best_row_idx + 1 < len(df):
+            combined = _combine_header_rows(new_cols, df.iloc[best_row_idx + 1].tolist())
+            if count_matches(combined) > best_matches:
+                new_cols, data_start = combined, best_row_idx + 2
+
         # Ensure column names are strings and handle empty/NaNs
         new_cols = [str(c).strip() if not pd.isna(c) else f"unnamed_{i}" for i, c in enumerate(new_cols)]
 
         # Slice DataFrame
-        new_df = df.iloc[best_row_idx + 1:].copy()
+        new_df = df.iloc[data_start:].copy()
         new_df.columns = new_cols
         # DataFrame index i corresponds to Excel row i + 2 (since row 1 is DataFrame columns)
         new_df["source_row_num"] = new_df.index + 2
@@ -175,6 +259,7 @@ def map_columns(df, fuzzy_threshold: int = 82, source_label: str = None):
     of original_header -> matched_standard_field (or None).
     """
     df, _ = align_header_row(df, fuzzy_threshold)
+    df = collapse_tally_ledgers(df)
 
     rename_map = {}
     mapping_report = {}
