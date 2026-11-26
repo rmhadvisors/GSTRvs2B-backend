@@ -345,6 +345,53 @@ def perform_matching(gstr_in_period: pd.DataFrame, books_df: pd.DataFrame, setti
     return matched_pairs, matched_gstr_ids, matched_books_ids
 
 
+def flag_gstin_mismatches(gstr_df: pd.DataFrame, books_df: pd.DataFrame,
+                          settings: ReconciliationSettings, name_threshold: int = 85) -> int:
+    """
+    Annotate leftover rows (Not in Books / Not in 2B) that have a counterpart on
+    the other side agreeing on party, invoice number, amount and date but not
+    GSTIN. Status is NOT changed, only `gstin_mismatch` and `note` are set so
+    the report can say "GSTIN mismatch" while the row stays in its sheet.
+    """
+    gstr_df["gstin_mismatch"] = ""
+    books_df["gstin_mismatch"] = ""
+    g_left = gstr_df[gstr_df["status"] == "NOT_IN_BOOKS"]
+    b_left = books_df[books_df["status"] == "NOT_IN_GSTR2B"]
+    used_b, count = set(), 0
+
+    for g_idx, g in g_left.iterrows():
+        norm_g = str(g.get("invoice_number_norm") or "").strip().upper()
+        if not norm_g:
+            continue
+        for b_idx, b in b_left.iterrows():
+            if b_idx in used_b:
+                continue
+            if norm_g != str(b.get("invoice_number_norm") or "").strip().upper():
+                continue
+            g_gstin = str(g.get("gstin") or "").strip().upper()
+            b_gstin = str(b.get("gstin") or "").strip().upper()
+            if g_gstin == b_gstin:
+                continue
+            if not (compare_amounts(g["taxable_value"], b["taxable_value"], settings.amount_tolerance)
+                    and compare_amounts(g["gross_amount"], b["gross_amount"], settings.amount_tolerance)):
+                continue
+            if pd.notna(g["invoice_date"]) and pd.notna(b["invoice_date"]) and \
+                    abs((g["invoice_date"] - b["invoice_date"]).days) > settings.date_window_days:
+                continue
+            if fuzz.token_set_ratio(str(g.get("party_name") or "").upper(),
+                                    str(b.get("party_name") or "").upper()) < name_threshold:
+                continue
+            used_b.add(b_idx)
+            detail = f"GSTIN mismatch (Books: {b_gstin or '-'}, 2B: {g_gstin or '-'})"
+            gstr_df.at[g_idx, "gstin_mismatch"] = "GSTIN MISMATCH (NOT IN BOOKS)"
+            books_df.at[b_idx, "gstin_mismatch"] = "GSTIN MISMATCH (NOT IN 2B)"
+            gstr_df.at[g_idx, "note"] = detail
+            books_df.at[b_idx, "note"] = detail
+            count += 1
+            break
+    return count
+
+
 def classify_matches(matched_pairs: list, gstr_df: pd.DataFrame, books_df: pd.DataFrame, gstr_dup_counts: dict, books_dup_counts: dict, settings: ReconciliationSettings) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Classify matched pairs into exact matches, invoice number formatting mismatches, and value mismatches.
@@ -700,6 +747,9 @@ def reconcile(gstr_df: pd.DataFrame, books_df: pd.DataFrame, gstr_aligned: pd.Da
     # listed instead of silently dropped.)
     gstr_df.loc[gstr_df["status"] == "UNPROCESSED", "status"] = "NOT_IN_BOOKS"
     books_df.loc[books_df["status"] == "UNPROCESSED", "status"] = "NOT_IN_GSTR2B"
+
+    # Label (only) leftover pairs that agree on everything except GSTIN
+    flag_gstin_mismatches(gstr_df, books_df, settings)
 
     # 5. Diagnostic Logging for every invoice (commented out)
     # print("=== DIAGNOSTIC LOGGING FOR ALL INVOICES ===")

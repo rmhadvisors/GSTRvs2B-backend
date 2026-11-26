@@ -168,6 +168,11 @@ def standard_rows(df: pd.DataFrame, source: str, sign: int = 1) -> pd.DataFrame:
 
     dates = pd.to_datetime(df["invoice_date"], errors="coerce")
     tax = df["igst"] + df["cgst"] + df["sgst"]
+    remark = df["status"].map(REMARK_BY_STATUS).fillna(df["status"])
+    if "gstin_mismatch" in df.columns:
+        # Only the label changes; the row stays in its NOT IN 2B / NOT IN BOOKS bucket
+        flagged = df["gstin_mismatch"].fillna("") != ""
+        remark = remark.where(~flagged, df["gstin_mismatch"])
     out = pd.DataFrame({
         "month": dates.dt.strftime("%b,%y"),
         "DATE": dates,
@@ -180,7 +185,7 @@ def standard_rows(df: pd.DataFrame, source: str, sign: int = 1) -> pd.DataFrame:
         "SGST": sign * df["sgst"],
         "RATE": (tax / df["taxable_value"].where(df["taxable_value"] != 0)).round(4).fillna(0),
         "SOURCE": source,
-        "REMARK": df["status"].map(REMARK_BY_STATUS).fillna(df["status"]),
+        "REMARK": remark,
         "CESS": sign * df["cess"],
         "NOTE": df["note"].fillna(""),
     })
@@ -225,7 +230,7 @@ def _write_standard_sheet(ws: Worksheet, df: pd.DataFrame, title: str):
                 cell.number_format = "#,##0.00"
 
     widths = {"month": 9, "DATE": 12, "PARTICULARS": 34, "INVOICE NO.": 22, "GSTIN": 18,
-              "RATE": 8, "SOURCE": 14, "REMARK": 16, "NOTE": 45}
+              "RATE": 8, "SOURCE": 14, "REMARK": 30, "NOTE": 55}
     for col_idx, col_name in enumerate(STANDARD_COLUMNS, start=1):
         ws.column_dimensions[get_column_letter(col_idx)].width = widths.get(col_name, 14)
 
